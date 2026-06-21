@@ -20,6 +20,7 @@ export function createInitialGameState() {
     relationships: initRelationships(trainees),
     schedule: {},
     logs: [{ day: 1, text: '事务所成立！五位练习生已就位，三年征途正式开始。' }],
+    eventHistory: [],
     pendingEvent: null,
     pendingRating: false,
     gameStatus: 'playing',
@@ -268,44 +269,124 @@ export function processDay(state) {
   const newDay = state.day + 1
   const pendingRating = state.day % CFG.rating.interval === 0
 
+  function snapshot() {
+    return {
+      money,
+      fans,
+      trainees: trainees.map((t) => ({
+        id: t.id,
+        name: t.name,
+        status: t.status,
+        fatigue: t.fatigue,
+        stress: t.stress,
+        illnessDays: t.illnessDays,
+        fans: t.fans,
+        stats: { ...t.stats },
+      })),
+    }
+  }
+
+  function calcImpact(before, after, extra = {}) {
+    const impact = {
+      moneyDelta: after.money - before.money,
+      fansDelta: after.fans - before.fans,
+      traineeImpacts: {},
+      ...extra,
+    }
+    for (const bt of before.trainees) {
+      const at = after.trainees.find((x) => x.id === bt.id)
+      if (!at) continue
+      const statDeltas = {}
+      for (const s of CFG.stats) {
+        const d = at.stats[s] - bt.stats[s]
+        if (d !== 0) statDeltas[s] = d
+      }
+      impact.traineeImpacts[bt.id] = {
+        name: bt.name,
+        fatigueDelta: at.fatigue - bt.fatigue,
+        stressDelta: at.stress - bt.stress,
+        illnessDaysDelta: at.illnessDays - bt.illnessDays,
+        fansDelta: at.fans - bt.fans,
+        statusChanged: at.status !== bt.status ? `${bt.status} → ${at.status}` : null,
+        statDeltas,
+      }
+    }
+    return impact
+  }
+
+  function recordEventHistory(event, impact, resolution = {}) {
+    const historyEntry = {
+      id: `evt_${state.day}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      eventId: event.type,
+      type: event.type,
+      label: event.label,
+      description: event.description,
+      priority: event.priority,
+      impactDescription: event.impactDescription,
+      day: state.day,
+      targetName: event.target?.name || null,
+      targetId: event.target?.id || null,
+      impact,
+      resolution,
+      resolvedAt: state.day,
+    }
+    eventHistory.push(historyEntry)
+  }
+
   let pendingEvent = null
+  let eventHistory = [...state.eventHistory]
+
   if (Math.random() < CFG.events.dailyChance) {
     pendingEvent = generateRandomEvent(trainees, state.day)
+
     if (pendingEvent.type === 'fan_surge') {
+      const before = snapshot()
       fans += pendingEvent.fansGain
+      const after = snapshot()
+      const impact = calcImpact(before, after)
+      recordEventHistory(pendingEvent, impact, { type: 'auto', note: '自动生效' })
       logs.push({ day: state.day, text: `【${pendingEvent.label}】粉丝 +${pendingEvent.fansGain}！` })
       pendingEvent = null
     } else if (pendingEvent.type === 'inspiration') {
-      const target = pendingEvent.target
+      const before = snapshot()
+      const target = trainees.find((t) => t.id === pendingEvent.target.id) || pendingEvent.target
       const stat = pickRandom(CFG.stats)
       target.stats[stat] = clamp(target.stats[stat] + pendingEvent.statBoost, 0, CFG.thresholds.statCap)
+      const after = snapshot()
+      const impact = calcImpact(before, after, { boostedStat: stat, boostedAmount: pendingEvent.statBoost })
+      recordEventHistory(pendingEvent, impact, { type: 'auto', note: '自动生效' })
       logs.push({
         day: state.day,
         text: `【${pendingEvent.label}】${target.name} 的${CFG.statLabels[stat]} +${pendingEvent.statBoost}！`,
       })
       pendingEvent = null
     } else if (pendingEvent.type === 'negative_news') {
+      const before = snapshot()
       fans = Math.max(0, fans - pendingEvent.fansLoss)
       for (const t of trainees) {
         if (t.status !== 'left') {
           t.stress = clamp(t.stress + pendingEvent.stressGain, 0, 100)
         }
       }
+      const after = snapshot()
+      const impact = calcImpact(before, after)
+      recordEventHistory(pendingEvent, impact, { type: 'auto', note: '自动生效' })
       logs.push({
         day: state.day,
         text: `【${pendingEvent.label}】粉丝 -${pendingEvent.fansLoss}，全员压力上升。`,
       })
       pendingEvent = null
     } else if (pendingEvent.type === 'illness') {
-      pendingEvent.target.illnessDays = pendingEvent.duration
-      pendingEvent.target.stress = clamp(
-        pendingEvent.target.stress + pendingEvent.stressGain,
-        0,
-        100
-      )
+      const before = snapshot()
+      const target = trainees.find((t) => t.id === pendingEvent.target.id) || pendingEvent.target
+      target.illnessDays = pendingEvent.duration
+      target.stress = clamp(target.stress + pendingEvent.stressGain, 0, 100)
+      const after = snapshot()
+      const impact = calcImpact(before, after, { illnessDuration: pendingEvent.duration })
+      recordEventHistory(pendingEvent, impact, { type: 'auto', note: '自动生效' })
       logs.push({
         day: state.day,
-        text: `【${pendingEvent.label}】${pendingEvent.target.name} 需要休养 ${pendingEvent.duration} 天。`,
+        text: `【${pendingEvent.label}】${target.name} 需要休养 ${pendingEvent.duration} 天。`,
       })
       pendingEvent = null
     }
@@ -321,6 +402,7 @@ export function processDay(state) {
     relationships,
     schedule: {},
     logs: [...state.logs, ...logs],
+    eventHistory,
     pendingEvent,
     pendingRating,
   }
@@ -342,12 +424,17 @@ function generateRandomEvent(trainees, day) {
   const picked = weightedPick(types)
   const target = pickRandom(active)
 
+  const targetCopy = target ? { id: target.id, name: target.name } : null
+
   const event = {
     type: picked.key,
     label: picked.label,
     description: picked.description,
+    priority: picked.priority,
+    impactDescription: picked.impactDescription,
+    priorityOrder: CFG.events.priorityOrder[picked.priority],
     day,
-    target,
+    target: targetCopy,
     resolved: false,
   }
 
@@ -374,6 +461,51 @@ function generateRandomEvent(trainees, day) {
   return event
 }
 
+function snapshotStateForImpact(state, trainees, money, fans) {
+  return {
+    money,
+    fans,
+    trainees: trainees.map((t) => ({
+      id: t.id,
+      name: t.name,
+      status: t.status,
+      fatigue: t.fatigue,
+      stress: t.stress,
+      illnessDays: t.illnessDays,
+      fans: t.fans,
+      stats: { ...t.stats },
+    })),
+  }
+}
+
+function calcImpactBetween(before, after, extra = {}) {
+  const impact = {
+    moneyDelta: after.money - before.money,
+    fansDelta: after.fans - before.fans,
+    traineeImpacts: {},
+    ...extra,
+  }
+  for (const bt of before.trainees) {
+    const at = after.trainees.find((x) => x.id === bt.id)
+    if (!at) continue
+    const statDeltas = {}
+    for (const s of CFG.stats) {
+      const d = at.stats[s] - bt.stats[s]
+      if (d !== 0) statDeltas[s] = d
+    }
+    impact.traineeImpacts[bt.id] = {
+      name: bt.name,
+      fatigueDelta: at.fatigue - bt.fatigue,
+      stressDelta: at.stress - bt.stress,
+      illnessDaysDelta: at.illnessDays - bt.illnessDays,
+      fansDelta: at.fans - bt.fans,
+      statusChanged: at.status !== bt.status ? `${bt.status} → ${at.status}` : null,
+      statDeltas,
+    }
+  }
+  return impact
+}
+
 export function resolvePoachingEvent(state, keepTrainee) {
   const event = state.pendingEvent
   if (!event || event.type !== 'poaching') return state
@@ -382,40 +514,71 @@ export function resolvePoachingEvent(state, keepTrainee) {
   const trainees = state.trainees.map((t) => ({ ...t, stats: { ...t.stats } }))
   const target = trainees.find((t) => t.id === event.target.id)
 
+  let money = state.money
+  let totalExpenses = state.totalExpenses
+  let resolution = {}
+  let extraImpact = {}
+
+  const beforeSnap = snapshotStateForImpact(state, trainees, money, state.fans)
+
   if (keepTrainee) {
     const cost = randInt(8000, 15000)
+    money -= cost
+    totalExpenses += cost
+    target.stress = clamp(target.stress + randInt(5, 12), 0, 100)
+    resolution = { type: 'paid', note: '重金挽留', cost }
+    extraImpact = { poachingCost: cost }
     logs.push({
       day: state.day,
       text: `【挖角危机】你花费 ¥${cost} 成功挽留 ${target.name}！`,
     })
-    target.stress = clamp(target.stress + randInt(5, 12), 0, 100)
-    return {
-      ...state,
-      money: state.money - cost,
-      totalExpenses: state.totalExpenses + cost,
-      trainees,
-      logs,
-      pendingEvent: null,
+  } else {
+    const roll = Math.random()
+    const resist = target.poachResist / 100
+    if (roll > event.successChance * (1 - resist * 0.5)) {
+      resolution = { type: 'stayed', note: '顺其自然，成功留下' }
+      logs.push({ day: state.day, text: `【挖角危机】${target.name} 决定留在事务所。` })
+    } else {
+      target.status = 'left'
+      resolution = { type: 'lost', note: '顺其自然，被挖走' }
+      extraImpact = { traineeLost: target.name }
+      logs.push({ day: state.day, text: `【挖角危机】${target.name} 被竞争对手挖走，离开了事务所！` })
     }
   }
 
-  const roll = Math.random()
-  const resist = target.poachResist / 100
-  if (roll > event.successChance * (1 - resist * 0.5)) {
-    logs.push({ day: state.day, text: `【挖角危机】${target.name} 决定留在事务所。` })
-    return { ...state, trainees, logs, pendingEvent: null }
-  }
+  const afterSnap = snapshotStateForImpact(state, trainees, money, state.fans)
+  const impact = calcImpactBetween(beforeSnap, afterSnap, extraImpact)
 
-  target.status = 'left'
-  logs.push({ day: state.day, text: `【挖角危机】${target.name} 被竞争对手挖走，离开了事务所！` })
-  const result = checkVictory({ ...state, trainees })
-  return {
+  const historyEntry = {
+    id: `evt_${state.day}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    eventId: event.type,
+    type: event.type,
+    label: event.label,
+    description: event.description,
+    priority: event.priority,
+    impactDescription: event.impactDescription,
+    day: state.day,
+    targetName: event.target?.name || null,
+    targetId: event.target?.id || null,
+    impact,
+    resolution,
+    resolvedAt: state.day,
+  }
+  const eventHistory = [...(state.eventHistory || []), historyEntry]
+
+  const newState = {
     ...state,
+    money,
+    totalExpenses,
     trainees,
     logs,
+    eventHistory,
     pendingEvent: null,
-    gameStatus: result || state.gameStatus,
   }
+  const result = checkVictory(newState)
+  if (result) newState.gameStatus = result
+
+  return newState
 }
 
 export function debutGroup(state, memberIds, groupName) {

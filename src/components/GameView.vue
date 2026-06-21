@@ -40,6 +40,7 @@
           :money="state.money"
           @release="(id) => $emit('release-single', id)"
         />
+        <EventHistory :history="state.eventHistory || []" />
         <RelationshipPanel
           :trainees="state.trainees"
           :relationships="state.relationships"
@@ -90,6 +91,7 @@ import RelationshipPanel from './RelationshipPanel.vue'
 import RatingModal from './RatingModal.vue'
 import DebutModal from './DebutModal.vue'
 import EventModal from './EventModal.vue'
+import EventHistory from './EventHistory.vue'
 import GameOverModal from './GameOverModal.vue'
 
 const props = defineProps({
